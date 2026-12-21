@@ -110,52 +110,111 @@ def is_us_dst(dt_utc: datetime.datetime) -> bool:
 # ==============================================================================
 # OANDA MARKET DATA PROVIDER & LIVE HELPERS
 # ==============================================================================
-def fetch_oanda_candles(instrument: str, granularity: str, target_date: datetime.date, end_date: Optional[datetime.date] = None) -> pd.DataFrame:
-    """Fetches real-time M15 candlesticks from OANDA API with IST conversion."""
-    if not OANDA_TOKEN:
+def fetch_tv_oanda_candles(instrument: str, granularity: str, target_date: datetime.date, end_date: Optional[datetime.date] = None, n_bars: int = 1500) -> pd.DataFrame:
+    """Fallback candle fetcher using TradingView (tvDatafeed OANDA feed) when OANDA REST API is unavailable."""
+    global _TV_FEED
+    import time
+    try:
+        from tvDatafeed import TvDatafeed, Interval
+    except ImportError:
         return pd.DataFrame()
-        
-    base_urls = ["https://api-fxpractice.oanda.com/v3", "https://api-fxtrade.oanda.com/v3"]
-    headers = {"Authorization": f"Bearer {OANDA_TOKEN}"}
-    start_utc = dt(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=2)
-    now_utc = dt.now(timezone.utc)
-    
-    params = {
-        "granularity": granularity,
-        "price": "M",
-        "from": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    tv_sym = instrument.replace("_", "").upper()
+    gran_map = {
+        "M1": (Interval.in_1_minute, timedelta(minutes=1)),
+        "M15": (Interval.in_15_minute, timedelta(minutes=15)),
+        "M30": (Interval.in_30_minute, timedelta(minutes=30)),
+        "H1": (Interval.in_1_hour, timedelta(hours=1)),
+        "H2": (Interval.in_2_hour, timedelta(hours=2)),
     }
+    if granularity not in gran_map:
+        return pd.DataFrame()
+    tv_interval, bar_delta = gran_map[granularity]
+
+    raw_df = None
+    for _ in range(3):
+        try:
+            if _TV_FEED is None:
+                _TV_FEED = TvDatafeed()
+            raw_df = _TV_FEED.get_hist(symbol=tv_sym, exchange="OANDA", interval=tv_interval, n_bars=n_bars)
+            if raw_df is not None and not raw_df.empty:
+                break
+        except Exception:
+            try:
+                _TV_FEED = TvDatafeed()
+            except Exception:
+                _TV_FEED = None
+        time.sleep(0.8)
+
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+
+    raw_df = raw_df.reset_index()
+    raw_df["time_utc"] = pd.to_datetime(raw_df["datetime"], utc=True)
+    start_utc = dt(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=2)
     eval_end_date = end_date if end_date is not None else target_date
     target_end_utc = dt(eval_end_date.year, eval_end_date.month, eval_end_date.day, 23, 59, 59, tzinfo=timezone.utc)
-    if target_end_utc < now_utc:
-        params["to"] = target_end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_utc = dt.now(timezone.utc)
+
+    sub = raw_df[(raw_df["time_utc"] >= start_utc) & (raw_df["time_utc"] <= target_end_utc)].copy()
+    if sub.empty:
+        return pd.DataFrame()
+
+    sub = sub.sort_values("time_utc").reset_index(drop=True)
+    sub["open"] = sub["open"].astype(float)
+    sub["high"] = sub["high"].astype(float)
+    sub["low"] = sub["low"].astype(float)
+    sub["close"] = sub["close"].astype(float)
+    sub["complete"] = sub["time_utc"].apply(lambda t: (t.to_pydatetime() + bar_delta) <= now_utc)
+    sub["dt_ist"] = sub["time_utc"].apply(lambda t: t.to_pydatetime().astimezone(timezone(timedelta(hours=5, minutes=30))))
+    sub["dt_ny"] = sub["time_utc"].apply(lambda t: t.to_pydatetime().astimezone(timezone(timedelta(hours=-4 if is_us_dst(t.to_pydatetime()) else -5))))
+    return sub[["time_utc", "open", "high", "low", "close", "complete", "dt_ist", "dt_ny"]]
+
+
+def fetch_oanda_candles(instrument: str, granularity: str, target_date: datetime.date, end_date: Optional[datetime.date] = None) -> pd.DataFrame:
+    """Fetches real-time M15 candlesticks from OANDA API with IST conversion, falling back to tvDatafeed."""
+    if OANDA_TOKEN:
+        base_urls = ["https://api-fxpractice.oanda.com/v3", "https://api-fxtrade.oanda.com/v3"]
+        headers = {"Authorization": f"Bearer {OANDA_TOKEN}"}
+        start_utc = dt(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=2)
+        now_utc = dt.now(timezone.utc)
         
-    for base_url in base_urls:
-        try:
-            url = f"{base_url}/instruments/{instrument}/candles"
-            r = requests.get(url, headers=headers, params=params, timeout=12)
-            if r.status_code == 200:
-                raw_candles = r.json().get("candles", [])
-                records = []
-                for c in raw_candles:
-                    t_str = c["time"][:19] + "Z"
-                    t_utc = dt.strptime(t_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                    records.append({
-                        "time_utc": t_utc,
-                        "open": float(c["mid"]["o"]),
-                        "high": float(c["mid"]["h"]),
-                        "low": float(c["mid"]["l"]),
-                        "close": float(c["mid"]["c"]),
-                        "complete": c.get("complete", True)
-                    })
-                df = pd.DataFrame(records)
-                if not df.empty:
-                    df["dt_ist"] = df["time_utc"].apply(lambda t: t.astimezone(timezone(timedelta(hours=5, minutes=30))))
-                    df["dt_ny"] = df["time_utc"].apply(lambda t: t.astimezone(timezone(timedelta(hours=-4 if is_us_dst(t) else -5))))
-                    return df
-        except Exception:
-            continue
-    return pd.DataFrame()
+        params = {
+            "granularity": granularity,
+            "price": "M",
+            "from": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        }
+        eval_end_date = end_date if end_date is not None else target_date
+        target_end_utc = dt(eval_end_date.year, eval_end_date.month, eval_end_date.day, 23, 59, 59, tzinfo=timezone.utc)
+        if target_end_utc < now_utc:
+            params["to"] = target_end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            
+        for base_url in base_urls:
+            try:
+                url = f"{base_url}/instruments/{instrument}/candles"
+                r = requests.get(url, headers=headers, params=params, timeout=12)
+                if r.status_code == 200:
+                    raw_candles = r.json().get("candles", [])
+                    records = []
+                    for c in raw_candles:
+                        t_str = c["time"][:19] + "Z"
+                        t_utc = dt.strptime(t_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                        records.append({
+                            "time_utc": t_utc,
+                            "open": float(c["mid"]["o"]),
+                            "high": float(c["mid"]["h"]),
+                            "low": float(c["mid"]["l"]),
+                            "close": float(c["mid"]["c"]),
+                            "complete": c.get("complete", True)
+                        })
+                    df = pd.DataFrame(records)
+                    if not df.empty:
+                        df["dt_ist"] = df["time_utc"].apply(lambda t: t.astimezone(timezone(timedelta(hours=5, minutes=30))))
+                        df["dt_ny"] = df["time_utc"].apply(lambda t: t.astimezone(timezone(timedelta(hours=-4 if is_us_dst(t) else -5))))
+                        return df
+            except Exception:
+                continue
+    return fetch_tv_oanda_candles(instrument, granularity, target_date, end_date=end_date)
 
 
 _TV_FEED = None
@@ -261,18 +320,29 @@ def get_latest_market_price(symbol: str) -> float:
         return 0.0
 
     inst = ("EUR_USD" if "EUR" in symbol.upper() else ("USD_JPY" if "JPY" in symbol.upper() else ("GBP_USD" if "GBP" in symbol.upper() else "XAU_USD")))
-    if not OANDA_TOKEN:
-        return 0.0
-    for base_url in ["https://api-fxpractice.oanda.com/v3", "https://api-fxtrade.oanda.com/v3"]:
-        try:
-            url = f"{base_url}/instruments/{inst}/candles"
-            r = requests.get(url, headers={"Authorization": f"Bearer {OANDA_TOKEN}"}, params={"count": 1, "price": "M", "granularity": "M1"}, timeout=5)
-            if r.status_code == 200:
-                c_list = r.json().get("candles", [])
-                if c_list:
-                    return float(c_list[-1]["mid"]["c"])
-        except Exception:
-            pass
+    if OANDA_TOKEN:
+        for base_url in ["https://api-fxpractice.oanda.com/v3", "https://api-fxtrade.oanda.com/v3"]:
+            try:
+                url = f"{base_url}/instruments/{inst}/candles"
+                r = requests.get(url, headers={"Authorization": f"Bearer {OANDA_TOKEN}"}, params={"count": 1, "price": "M", "granularity": "M1"}, timeout=5)
+                if r.status_code == 200:
+                    c_list = r.json().get("candles", [])
+                    if c_list:
+                        return float(c_list[-1]["mid"]["c"])
+            except Exception:
+                pass
+    # Fallback to tvDatafeed OANDA feed
+    try:
+        global _TV_FEED
+        from tvDatafeed import TvDatafeed, Interval
+        if _TV_FEED is None:
+            _TV_FEED = TvDatafeed()
+        tv_sym = inst.replace("_", "")
+        df_m1 = _TV_FEED.get_hist(symbol=tv_sym, exchange="OANDA", interval=Interval.in_1_minute, n_bars=3)
+        if df_m1 is not None and not df_m1.empty:
+            return float(df_m1.iloc[-1]["close"])
+    except Exception:
+        pass
     return 0.0
 
 def fetch_m1_exit_time(instrument: str, start_dt_utc: datetime.datetime, end_dt_utc: datetime.datetime, 
@@ -357,6 +427,27 @@ def fetch_m1_exit_time(instrument: str, start_dt_utc: datetime.datetime, end_dt_
                 break
         if success:
             break
+    # Fallback to tvDatafeed M1 OANDA feed
+    try:
+        global _TV_FEED
+        from tvDatafeed import TvDatafeed, Interval
+        if _TV_FEED is None:
+            _TV_FEED = TvDatafeed()
+        tv_sym = instrument.replace("_", "").upper()
+        m1_df = _TV_FEED.get_hist(symbol=tv_sym, exchange="OANDA", interval=Interval.in_1_minute, n_bars=1500)
+        if m1_df is not None and not m1_df.empty:
+            m1_df = m1_df.reset_index()
+            m1_df["time_utc"] = pd.to_datetime(m1_df["datetime"], utc=True)
+            sub = m1_df[(m1_df["time_utc"] >= start_dt_utc) & (m1_df["time_utc"] <= end_dt_utc)].sort_values("time_utc")
+            for _, row in sub.iterrows():
+                c_high, c_low = float(row["high"]), float(row["low"])
+                hit = (c_low <= sl_price or c_high >= tp_price) if direction == "long" else (c_high >= sl_price or c_low <= tp_price)
+                if hit:
+                    t_close_utc = row["time_utc"].to_pydatetime() + timedelta(minutes=1)
+                    t_close_ist = t_close_utc.astimezone(timezone(timedelta(hours=5, minutes=30)))
+                    return t_close_ist.strftime("%Y-%m-%dT%H:%M")
+    except Exception:
+        pass
     return None
 
 # ==============================================================================
